@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-零 API Key 稳健标的合约信号 + 市场突发热点雷达（Telegram 版）
+全能金融交易员 & AI 前沿 Telegram 群聊/频道小助手（零 API Key，纯 Python 3 标准库）
 
-核心特点：
-1. 只盯不易被控盘的高流动性核心标的：
-   - 24/7 永续合约（OKX 1H K线 + 实时资金费率）：BTC、ETH、黄金(XAU)、白银(XAG)
-   - 核心美股标的（腾讯财经日K线）：特斯拉(TSLA)、美光(MU)、Anthropic(ANT)
-2. 事件驱动、不刷屏：
-   - 只有真正出现高胜率形态（放量突破/跌破、短时急涨急跌、超买超卖极值）或重大热点快讯时才推送；
-   - 附带基于 ATR 波动率与结构位计算的参考入场区、止损位、三档止盈位（TP1/TP2/TP3）与风控提示；
-   - 本地支持 `--loop --interval 60` 秒级/分钟级常驻监控；GitHub Actions 支持每 15 分钟巡检并自动去重。
+五大核心模块：
+1. 全网热点 + 爆点新闻雷达（Google News 全球热搜/科技/金融 + CoinTelegraph + 可选 RSSHub）→ 直发公开频道
+2. AI 圈一手前沿信源直连（OpenAI / Google AI / DeepMind 官方博客 + Hacker News + GitHub AI 飙升榜）→ 直发公开频道
+3. 主流资产合约策略引擎（BTC/ETH/SOL/BNB/XRP/黄金/白银 + TSLA/NVDA/MU/ANT/AAPL/MSFT）→ 先私聊管理员带按钮审核，点击「发布到公开频道」后发出极简交易员格式策略
+4. 策略闭环追踪 & 自动战绩播报 → 自动盯盘限价成交、止盈、止损并播报，每周日自动发战绩周报
+5. 重大宏观日历提前 30 分钟预警（ForexFactory 美元高影响事件：CPI/非农/FOMC/PCE 等）→ 直发公开频道
+
+管理员私聊指令：
+  /status  查看当前运行状态与正在跟踪的挂单/持仓
+  /weekly  立即查看本周战绩统计
+  /test    发送一条实测合约审核卡片到私聊（用于体验一键审核发布）
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import html
 import json
 import os
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -32,42 +36,205 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+BJ_TZ = timezone(timedelta(hours=8))
 
-# 默认稳健标的池（可通过环境变量覆盖）
+# ---------------- 1. 标的池配置 ----------------
+# (inst_id, 展示简称, 中文名, 板块, 默认杠杆, 开仓比例)
 OKX_SWAPS = [
-    ("BTC-USDT-SWAP", "比特币 BTC", "加密龙头"),
-    ("ETH-USDT-SWAP", "以太坊 ETH", "加密二饼"),
-    ("XAU-USDT-SWAP", "现货黄金 XAU", "贵金属"),
-    ("XAG-USDT-SWAP", "现货白银 XAG", "贵金属"),
+    ("BTC-USDT-SWAP", "BTC", "比特币", "加密龙头", "100X", "10%"),
+    ("ETH-USDT-SWAP", "ETH", "以太坊", "加密主流", "100X", "10%"),
+    ("SOL-USDT-SWAP", "SOL", "索拉纳", "加密主流", "100X", "10%"),
+    ("BNB-USDT-SWAP", "BNB", "币安币", "加密主流", "50X", "10%"),
+    ("XRP-USDT-SWAP", "XRP", "瑞波币", "加密主流", "50X", "10%"),
+    ("XAU-USDT-SWAP", "XAU(黄金)", "现货黄金", "贵金属", "100X", "10%"),
+    ("XAG-USDT-SWAP", "XAG(白银)", "现货白银", "贵金属", "50X", "10%"),
 ]
 
 US_STOCKS = [
-    ("TSLA", "特斯拉 TSLA", "美股科技"),
-    ("MU", "美光 MU", "美股半导体"),
-    ("ANT", "Anthropic ANT", "美股AI"),
+    ("TSLA", "TSLA(特斯拉)", "特斯拉", "美股科技", "20X", "10%"),
+    ("NVDA", "NVDA(英伟达)", "英伟达", "美股AI", "20X", "10%"),
+    ("MU", "MU(美光)", "美光科技", "美股半导体", "20X", "10%"),
+    ("ANT", "ANT(Anthropic)", "Anthropic", "美股AI", "20X", "10%"),
+    ("AAPL", "AAPL(苹果)", "苹果", "美股科技", "20X", "10%"),
+    ("MSFT", "MSFT(微软)", "微软", "美股科技", "20X", "10%"),
 ]
 
-DEFAULT_KEYWORDS = [
-    "特朗普", "Trump", "马斯克", "Musk",
-    "美联储", "鲍威尔", "Fed", "降息", "加息", "CPI", "非农",
-    "SEC", "ETF", "批准", "上币", "暴涨", "暴跌", "飙升", "崩盘", "爆仓",
-    "比特币", "以太坊", "黄金", "白银", "特斯拉", "美光", "Anthropic",
+# ---------------- 2. 新闻与 AI 一手信源 ----------------
+HOT_NEWS_FEEDS = [
+    (
+        "金融/名人突发",
+        "https://news.google.com/rss/search?q=(%E7%89%B9%E6%9C%97%E6%99%AE+OR+%E9%A9%AC%E6%96%AF%E5%85%8B)+(%E5%8A%A0%E5%AF%86+OR+%E6%AF%94%E7%89%B9%E5%B8%81+OR+%E7%BE%8E%E8%82%A1+OR+%E5%85%B3%E7%A8%8E+OR+%E7%89%B9%E6%96%AF%E6%8B%89+OR+%E7%BE%8E%E8%81%94%E5%82%A8)+when:1d&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        True,
+    ),
+    (
+        "行情异动快讯",
+        "https://news.google.com/rss/search?q=(%E6%AF%94%E7%89%B9%E5%B8%81+OR+%E4%BB%A5%E5%A4%AA%E5%9D%8A+OR+%E9%BB%84%E9%87%91+OR+%E7%99%BD%E9%93%B6+OR+%E7%BE%8E%E5%85%89+OR+Anthropic+OR+%E8%8B%B1%E4%BC%9F%E8%BE%BE)+(%E6%9A%B4%E6%B6%A8+OR+%E6%9A%B4%E8%B7%8C+OR+ETF+OR+%E8%B4%A2%E6%8A%A5+OR+%E5%A4%A7%E6%B6%A8+OR+%E5%A4%A7%E8%B7%8C)+when:1d&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        True,
+    ),
+    (
+        "科技前沿",
+        "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        True,
+    ),
+    (
+        "全球重大热搜",
+        "https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        True,
+    ),
+    (
+        "CoinTelegraph",
+        "https://cointelegraph.com/rss",
+        True,
+    ),
 ]
 
-NEWS_RSS_URLS = [
-    "https://news.google.com/rss/search?q=(%E7%89%B9%E6%9C%97%E6%99%AE+OR+%E9%A9%AC%E6%96%AF%E5%85%8B)+(%E5%8A%A0%E5%AF%86+OR+%E6%AF%94%E7%89%B9%E5%B8%81+OR+%E7%BE%8E%E8%82%A1+OR+%E5%85%B3%E7%A8%8E+OR+%E7%89%B9%E6%96%AF%E6%8B%89+OR+%E7%BE%8E%E8%81%94%E5%82%A8)+when:1d&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
-    "https://news.google.com/rss/search?q=(%E6%AF%94%E7%89%B9%E5%B8%81+OR+%E4%BB%A5%E5%A4%AA%E5%9D%8A+OR+%E9%BB%84%E9%87%91+OR+%E7%99%BD%E9%93%B6+OR+%E7%BE%8E%E5%85%89+OR+Anthropic)+(%E6%9A%B4%E6%B6%A8+OR+%E6%9A%B4%E8%B7%8C+OR+ETF+OR+%E8%B4%A2%E6%8A%A5+OR+%E5%A4%A7%E6%B6%A8+OR+%E5%A4%A7%E8%B7%8C)+when:1d&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
-    "https://news.google.com/rss/search?q=(Trump+OR+Musk)+(crypto+OR+Bitcoin+OR+stock+OR+tariff+OR+Tesla)+when:1d&hl=en-US&gl=US&ceid=US:en",
+DEFAULT_HOT_KEYWORDS = [
+    "特朗普", "Trump", "马斯克", "Musk", "美联储", "鲍威尔", "Fed", "降息", "加息",
+    "CPI", "非农", "关税", "SEC", "ETF", "上币", "暴涨", "暴跌", "飙升", "崩盘", "爆仓",
+    "比特币", "Bitcoin", "以太坊", "Ethereum", "黄金", "白银", "特斯拉", "Tesla",
+    "英伟达", "NVIDIA", "美光", "Anthropic", "OpenAI", "Codex", "Gemini", "Claude",
+    "智能体", "Agent", "突发", "身亡", "遇刺", "停火", "战争", "制裁", "史上",
 ]
 
+AI_OFFICIAL_FEEDS = [
+    ("OpenAI 官方", "https://openai.com/news/rss.xml"),
+    ("Google AI 官方", "https://blog.google/technology/ai/rss/"),
+    ("DeepMind 官方", "https://deepmind.google/blog/rss.xml"),
+]
 
-def http_get_json(url: str, timeout: int = 12) -> dict:
+MACRO_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+
+MACRO_ZH_MAP = {
+    "CPI": "美国 CPI 通胀数据",
+    "Core CPI": "美国核心 CPI",
+    "Non-Farm Employment Change": "美国非农就业数据 (NFP)",
+    "Unemployment Rate": "美国失业率",
+    "Federal Funds Rate": "美联储利率决议",
+    "FOMC": "美联储 FOMC 会议/声明",
+    "Core PCE Price Index": "美国核心 PCE 物价指数",
+    "PPI": "美国 PPI 生产者物价指数",
+    "Core PPI": "美国核心 PPI",
+    "Unemployment Claims": "美国初请失业金人数",
+    "Retail Sales": "美国零售销售数据",
+    "GDP": "美国 GDP 数据",
+    "ISM": "美国 ISM PMI 指数",
+}
+
+STATE_LOCK = threading.Lock()
+
+
+# ---------------- 基础网络与工具 ----------------
+
+def http_get_bytes(url: str, timeout: int = 12) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return resp.read()
 
 
-# ---------------- 指标计算 ----------------
+def http_get_json(url: str, timeout: int = 12) -> dict | list:
+    return json.loads(http_get_bytes(url, timeout=timeout).decode("utf-8"))
+
+
+def fmt_price(price: float) -> str:
+    if price >= 1000:
+        return f"{price:.1f}" if price < 10000 else f"{price:.0f}"
+    if price >= 10:
+        return f"{price:.2f}"
+    return f"{price:.4f}"
+
+
+def now_bj_str() -> str:
+    return datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+# ---------------- Telegram API 封装 ----------------
+
+def tg_api(token: str, method: str, payload: dict, timeout: int = 20) -> dict:
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+        if not res.get("ok"):
+            raise RuntimeError(f"Telegram {method} error: {res}")
+        return res
+
+
+def send_tg_message(
+    token: str,
+    chat_id: str | int,
+    text: str,
+    thread_id: str | None = None,
+    reply_markup: dict | None = None,
+) -> dict:
+    payload: dict = {
+        "chat_id": str(chat_id),
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if thread_id:
+        payload["message_thread_id"] = int(thread_id)
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return tg_api(token, "sendMessage", payload)
+
+
+# ---------------- 状态持久化 ----------------
+
+def load_state(path: Path) -> dict:
+    with STATE_LOCK:
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                for k, default in [
+                    ("signals", {}),
+                    ("news", {}),
+                    ("ai_news", {}),
+                    ("macro_alerts", {}),
+                    ("pending_approvals", {}),
+                    ("trades", {}),
+                    ("weekly_sent", {}),
+                    ("update_offset", 0),
+                ]:
+                    data.setdefault(k, default)
+                return data
+            except Exception:
+                pass
+        return {
+            "signals": {},
+            "news": {},
+            "ai_news": {},
+            "macro_alerts": {},
+            "pending_approvals": {},
+            "trades": {},
+            "weekly_sent": {},
+            "update_offset": 0,
+        }
+
+
+def save_state(path: Path, state: dict) -> None:
+    now_ts = int(time.time())
+    with STATE_LOCK:
+        state["signals"] = {k: v for k, v in state.get("signals", {}).items() if now_ts - v < 48 * 3600}
+        state["news"] = {k: v for k, v in state.get("news", {}).items() if now_ts - v < 72 * 3600}
+        state["ai_news"] = {k: v for k, v in state.get("ai_news", {}).items() if now_ts - v < 7 * 86400}
+        state["macro_alerts"] = {k: v for k, v in state.get("macro_alerts", {}).items() if now_ts - v < 7 * 86400}
+        # 超过 12 小时未审核的草稿自动清理
+        state["pending_approvals"] = {
+            k: v for k, v in state.get("pending_approvals", {}).items()
+            if now_ts - v.get("created_at", now_ts) < 12 * 3600
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+
+# ---------------- 指标与行情抓取 ----------------
 
 def calc_ema(values: list[float], period: int) -> list[float]:
     if not values:
@@ -112,15 +279,12 @@ def calc_atr(highs: list[float], lows: list[float], closes: list[float], period:
     return atr
 
 
-# ---------------- 数据抓取 ----------------
-
-def fetch_okx_swap(inst_id: str, label: str, sector: str, bar: str = "1H", limit: int = 60) -> dict | None:
+def fetch_okx_swap(inst_id: str, short_name: str, cn_name: str, sector: str, leverage: str, pos_ratio: str) -> dict | None:
     try:
-        candle_url = f"https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={limit}"
-        rows = http_get_json(candle_url).get("data", [])
+        rows = http_get_json(f"https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar=1H&limit=60").get("data", [])
         if len(rows) < 25:
             return None
-        rows = list(reversed(rows))  # 时间正序: [ts, o, h, l, c, vol, ...]
+        rows = list(reversed(rows))
         opens = [float(r[1]) for r in rows]
         highs = [float(r[2]) for r in rows]
         lows = [float(r[3]) for r in rows]
@@ -129,17 +293,19 @@ def fetch_okx_swap(inst_id: str, label: str, sector: str, bar: str = "1H", limit
 
         funding_rate = None
         try:
-            fr_url = f"https://www.okx.com/api/v5/public/funding-rate?instId={inst_id}"
-            fr_data = http_get_json(fr_url).get("data", [])
+            fr_data = http_get_json(f"https://www.okx.com/api/v5/public/funding-rate?instId={inst_id}").get("data", [])
             if fr_data and fr_data[0].get("fundingRate") is not None:
-                funding_rate = float(fr_data[0]["fundingRate"]) * 100.0  # 百分比
+                funding_rate = float(fr_data[0]["fundingRate"]) * 100.0
         except Exception:
             pass
 
         return {
             "id": inst_id,
-            "label": label,
+            "product": short_name,
+            "cn_name": cn_name,
             "sector": sector,
+            "leverage": leverage,
+            "pos_ratio": pos_ratio,
             "timeframe": "1小时线",
             "is_swap": True,
             "opens": opens,
@@ -154,14 +320,14 @@ def fetch_okx_swap(inst_id: str, label: str, sector: str, bar: str = "1H", limit
         return None
 
 
-def fetch_us_stock(ticker: str, label: str, sector: str, count: int = 60) -> dict | None:
+def fetch_us_stock(ticker: str, short_name: str, cn_name: str, sector: str, leverage: str, pos_ratio: str) -> dict | None:
     up = ticker.strip().upper()
     best_rows = []
     for suffix in (".OQ", ".N", ".AM"):
         qq_sym = f"us{up}{suffix}"
         url = (
             f"https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get"
-            f"?param={urllib.parse.quote(qq_sym, safe='.')},day,,,{count},qfq"
+            f"?param={urllib.parse.quote(qq_sym, safe='.')},day,,,60,qfq"
         )
         try:
             data = http_get_json(url)
@@ -194,8 +360,11 @@ def fetch_us_stock(ticker: str, label: str, sector: str, count: int = 60) -> dic
 
     return {
         "id": up,
-        "label": label,
+        "product": short_name,
+        "cn_name": cn_name,
         "sector": sector,
+        "leverage": leverage,
+        "pos_ratio": pos_ratio,
         "timeframe": "日线",
         "is_swap": False,
         "opens": opens,
@@ -207,13 +376,24 @@ def fetch_us_stock(ticker: str, label: str, sector: str, count: int = 60) -> dic
     }
 
 
-# ---------------- 策略信号与点位计算 ----------------
+def fetch_latest_price(asset_id: str, is_swap: bool) -> float | None:
+    try:
+        if is_swap:
+            data = http_get_json(f"https://www.okx.com/api/v5/market/ticker?instId={asset_id}").get("data", [])
+            if data and data[0].get("last"):
+                return float(data[0]["last"])
+        else:
+            a = fetch_us_stock(asset_id, asset_id, asset_id, "", "20X", "10%")
+            if a and a["closes"]:
+                return a["closes"][-1]
+    except Exception:
+        pass
+    return None
+
+
+# ---------------- 3. 合约策略评估（ATR 自适应点位） ----------------
 
 def evaluate_signal(asset: dict) -> dict | None:
-    """
-    评估标的当前是否出现高胜率交易信号，并计算基于 ATR + 结构位的参考入场/止损/止盈。
-    返回字典包含 score（信号强度，>=60 表示正式触发），便于 --force 演示时挑选最强标的。
-    """
     closes = asset["closes"]
     highs = asset["highs"]
     lows = asset["lows"]
@@ -223,22 +403,19 @@ def evaluate_signal(asset: dict) -> dict | None:
     prev_close = closes[-2]
     bar_chg = (price - prev_close) / prev_close * 100.0 if prev_close else 0.0
 
-    ema9_series = calc_ema(closes, 9)
-    ema21_series = calc_ema(closes, 21)
-    ema9, ema21 = ema9_series[-1], ema21_series[-1]
-    prev_ema9, prev_ema21 = ema9_series[-2], ema21_series[-2]
+    ema9_s = calc_ema(closes, 9)
+    ema21_s = calc_ema(closes, 21)
+    ema9, ema21 = ema9_s[-1], ema21_s[-1]
+    prev_ema9, prev_ema21 = ema9_s[-2], ema21_s[-2]
 
     rsi = calc_rsi(closes, 14) or 50.0
-    atr = calc_atr(highs, lows, closes, 14) or (price * 0.015)
+    atr = calc_atr(highs, lows, closes, 14) or (price * 0.012)
 
     avg_vol = sum(volumes[-11:-1]) / 10.0 if len(volumes) >= 11 else 0.0
     vol_ratio = (volumes[-1] / avg_vol) if avg_vol > 0 else 1.0
 
     recent_high_20 = max(highs[-21:-1])
     recent_low_20 = min(lows[-21:-1])
-    swing_low_10 = min(lows[-11:-1])
-    swing_high_10 = max(highs[-11:-1])
-
     is_swap = asset["is_swap"]
     surge_th = 2.0 if is_swap else 4.0
 
@@ -246,25 +423,23 @@ def evaluate_signal(asset: dict) -> dict | None:
     reasons = []
     score = 0
 
-    # 1. 多头突破 / 金叉 / 放量急涨
     if price > recent_high_20 and rsi < 78:
         direction = "LONG"
         reasons.append(f"突破近20周期高点({fmt_price(recent_high_20)})")
         score += 45
     elif prev_ema9 <= prev_ema21 and ema9 > ema21 and price > ema21:
         direction = "LONG"
-        reasons.append("EMA9 上穿 EMA21 金叉启动")
+        reasons.append("EMA9上穿EMA21金叉启动")
         score += 40
     elif bar_chg >= surge_th and price >= ema21:
         direction = "LONG"
-        reasons.append(f"单根放量拉升 +{bar_chg:.2f}%")
+        reasons.append(f"放量急涨 +{bar_chg:.2f}%")
         score += 40
     elif rsi <= 28 and closes[-1] > asset["opens"][-1]:
         direction = "LONG"
-        reasons.append(f"RSI({rsi:.1f})深度超卖后收阳企稳")
+        reasons.append(f"RSI({rsi:.1f})深度超卖企稳")
         score += 38
 
-    # 2. 空头跌破 / 死叉 / 放量急跌 / 极度超买回落
     if direction is None:
         if price < recent_low_20 and rsi > 22:
             direction = "SHORT"
@@ -272,350 +447,791 @@ def evaluate_signal(asset: dict) -> dict | None:
             score += 45
         elif prev_ema9 >= prev_ema21 and ema9 < ema21 and price < ema21:
             direction = "SHORT"
-            reasons.append("EMA9 下穿 EMA21 死叉走弱")
+            reasons.append("EMA9下穿EMA21死叉走弱")
             score += 40
         elif bar_chg <= -surge_th and price <= ema21:
             direction = "SHORT"
-            reasons.append(f"单根放量下挫 {bar_chg:.2f}%")
+            reasons.append(f"放量急跌 {bar_chg:.2f}%")
             score += 40
         elif rsi >= 76 and closes[-1] < asset["opens"][-1]:
             direction = "SHORT"
-            reasons.append(f"RSI({rsi:.1f})高位超买后收阴遇阻")
+            reasons.append(f"RSI({rsi:.1f})高位超买回落")
             score += 38
 
-    # 若没有明显信号，记录弱趋势得分（仅用于 --force 演示，绝不正式触发）
-    has_primary_trigger = direction is not None
-    if not has_primary_trigger:
+    has_primary = direction is not None
+    if not has_primary:
         if price >= ema9 >= ema21 and bar_chg >= 0:
             direction = "LONG"
-            reasons.append("均线多头排列（观察位，尚未突破放量）")
+            reasons.append("均线多头排列（观察位）")
             score = 30
         elif price <= ema9 <= ema21 and bar_chg <= 0:
             direction = "SHORT"
-            reasons.append("均线空头排列（观察位，尚未跌破放量）")
+            reasons.append("均线空头排列（观察位）")
             score = 30
         else:
             return None
 
-    # 量能 & 动量加分（仅在已有主触发条件时计入正式得分）
-    if has_primary_trigger:
+    if has_primary:
         if vol_ratio >= 1.5:
-            reasons.append(f"成交量放大 {vol_ratio:.1f}x")
+            reasons.append(f"成交量放大{vol_ratio:.1f}x")
             score += 25
         elif vol_ratio >= 1.2:
-            reasons.append(f"温和放量 {vol_ratio:.1f}x")
+            reasons.append(f"温和放量{vol_ratio:.1f}x")
             score += 15
-
         if direction == "LONG" and 50 <= rsi <= 70:
             score += 15
         elif direction == "SHORT" and 30 <= rsi <= 50:
             score += 15
 
-    # 计算参考入场、止损、止盈（ATR + 近期结构位）
-    risk_unit = max(atr * 1.4, price * (0.008 if is_swap else 0.02))
+    # 按各品种实时 ATR 波动率自适应计算限价点位、止盈、止损
+    # 限价单小幅回踩入场（提高盈亏比），止损约 1.2*ATR（且按品种做合理上下限保护），止盈 2.0*风险距离
+    min_sl_pct = 0.008 if is_swap else 0.025
+    max_sl_pct = 0.035 if is_swap else 0.080
+    raw_sl_dist = max(atr * 1.2, price * min_sl_pct)
+    sl_dist = min(raw_sl_dist, price * max_sl_pct)
+    pullback = min(atr * 0.25, sl_dist * 0.25)
+
     if direction == "LONG":
-        entry_low = max(ema9, price - atr * 0.35)
-        entry_high = price
-        if entry_low > entry_high:
-            entry_low = price * 0.996
-        sl_atr = price - risk_unit
-        sl_struct = swing_low_10 * 0.997
-        # 取更紧凑但不低于 0.6*ATR 的止损
-        sl = max(sl_struct, sl_atr) if (price - sl_struct) >= atr * 0.6 else sl_atr
-        risk = max(price - sl, price * 0.005)
-        tp1 = price + risk * 1.5
-        tp2 = price + risk * 2.5
-        tp3 = price + risk * 3.5
+        limit_price = price - pullback
+        sl_price = limit_price - sl_dist
+        tp_price = limit_price + sl_dist * 2.0
     else:
-        entry_low = price
-        entry_high = min(ema9, price + atr * 0.35)
-        if entry_high < entry_low:
-            entry_high = price * 1.004
-        sl_atr = price + risk_unit
-        sl_struct = swing_high_10 * 1.003
-        sl = min(sl_struct, sl_atr) if (sl_struct - price) >= atr * 0.6 else sl_atr
-        risk = max(sl - price, price * 0.005)
-        tp1 = price - risk * 1.5
-        tp2 = price - risk * 2.5
-        tp3 = price - risk * 3.5
+        limit_price = price + pullback
+        sl_price = limit_price + sl_dist
+        tp_price = limit_price - sl_dist * 2.0
 
-    sl_pct = abs(price - sl) / price * 100.0
-    tp2_pct = abs(tp2 - price) / price * 100.0
-
+    sig_id = hashlib.sha1(f"{asset['id']}:{direction}:{int(time.time())}".encode()).hexdigest()[:10]
     return {
-        "asset": asset,
+        "sig_id": sig_id,
+        "asset_id": asset["id"],
+        "is_swap": is_swap,
+        "product": asset["product"],
+        "cn_name": asset["cn_name"],
+        "sector": asset["sector"],
+        "timeframe": asset["timeframe"],
         "direction": direction,
-        "score": score,
-        "triggered": score >= 60,
+        "direction_cn": "做多" if direction == "LONG" else "做空",
+        "leverage": asset["leverage"],
+        "pos_ratio": asset["pos_ratio"],
         "price": price,
+        "limit_price": limit_price,
+        "tp_price": tp_price,
+        "sl_price": sl_price,
         "bar_chg": bar_chg,
         "rsi": rsi,
         "vol_ratio": vol_ratio,
+        "funding_rate": asset.get("funding_rate"),
         "reasons": reasons,
-        "entry_low": entry_low,
-        "entry_high": entry_high,
-        "sl": sl,
-        "sl_pct": sl_pct,
-        "tp1": tp1,
-        "tp2": tp2,
-        "tp2_pct": tp2_pct,
-        "tp3": tp3,
+        "score": score,
+        "triggered": score >= 60,
+        "created_at": int(time.time()),
     }
 
 
-# ---------------- 突发新闻雷达 ----------------
-
-def fetch_hot_news(keywords: list[str], max_age_hours: float = 3.0, limit: int = 4) -> list[dict]:
-    now_utc = datetime.now(timezone.utc)
-    hits = []
-    seen_titles = set()
-    kw_lower = [k.lower() for k in keywords if k.strip()]
-
-    for url in NEWS_RSS_URLS:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                root = ET.fromstring(resp.read())
-            for item in root.findall(".//item"):
-                title = (item.findtext("title") or "").strip()
-                link = (item.findtext("link") or "").strip()
-                pub_raw = (item.findtext("pubDate") or "").strip()
-                if not title or not link or title in seen_titles:
-                    continue
-
-                pub_dt = None
-                if pub_raw:
-                    try:
-                        pub_dt = email.utils.parsedate_to_datetime(pub_raw)
-                        if pub_dt.tzinfo is None:
-                            pub_dt = pub_dt.replace(tzinfo=timezone.utc)
-                    except Exception:
-                        pub_dt = None
-
-                if pub_dt and (now_utc - pub_dt) > timedelta(hours=max_age_hours):
-                    continue
-
-                t_low = title.lower()
-                matched = [k for k in keywords if k.lower() in t_low]
-                if not matched:
-                    continue
-
-                seen_titles.add(title)
-                news_id = hashlib.sha1(title.encode("utf-8")).hexdigest()[:12]
-                hits.append({
-                    "id": news_id,
-                    "title": title,
-                    "link": link,
-                    "matched": matched[:3],
-                    "pub_dt": pub_dt,
-                })
-                if len(hits) >= limit:
-                    return hits
-        except Exception as exc:
-            print(f"[WARN] 拉取快讯 RSS 失败: {exc}", file=sys.stderr)
-    return hits
+def format_public_strategy(sig: dict) -> str:
+    """用户指定的极简交易员公开频道发单格式。"""
+    return (
+        "合约策略\n\n"
+        f"具体产品：{html.escape(sig['product'])}\n\n"
+        f"进行方向：{sig['direction_cn']}\n\n"
+        f"全仓杠杆：{sig['leverage']}\n\n"
+        f"开仓比例：{sig['pos_ratio']}\n\n"
+        f"限价单点位：{fmt_price(sig['limit_price'])}\n\n"
+        f"止盈点位：{fmt_price(sig['tp_price'])}\n\n"
+        f"止损点位：{fmt_price(sig['sl_price'])}\n\n"
+        "🔥🔥🔥🔥🔥"
+    )
 
 
-# ---------------- 格式化与发送 ----------------
+def format_admin_review_card(sig: dict) -> str:
+    """发给管理员私聊的审核卡片（上方附技术依据，下方为原样策略预览）。"""
+    fr_str = ""
+    if sig.get("funding_rate") is not None:
+        fr_str = f" | 费率 {sig['funding_rate']:+.4f}%"
+    meta = (
+        f"🛎 <b>待审核合约策略</b>（{sig['timeframe']} · 评分 {sig['score']}/100）\n"
+        f"现价：<code>{fmt_price(sig['price'])}</code>（{sig['bar_chg']:+.2f}%） | RSI {sig['rsi']:.1f} | 量比 {sig['vol_ratio']:.1f}x{fr_str}\n"
+        f"依据：{'；'.join(html.escape(r) for r in sig['reasons'])}\n"
+        "──────────────\n"
+    )
+    return meta + format_public_strategy(sig)
 
-def fmt_price(price: float) -> str:
-    if price >= 1000:
-        return f"{price:,.2f}"
-    if price >= 10:
-        return f"{price:.2f}"
-    return f"{price:.4f}"
+
+# ---------------- 4. 策略闭环追踪与战绩周报 ----------------
+
+def check_active_trades(token: str, channel_id: str, thread_id: str | None, state: dict) -> bool:
+    """检查已发布的挂单/持仓是否触及限价入场、止盈或止损，并自动在公开频道播报。"""
+    changed = False
+    now_ts = int(time.time())
+    trades = state.get("trades", {})
+
+    for tid, tr in list(trades.items()):
+        status = tr.get("status")
+        if status not in ("PENDING", "OPEN"):
+            continue
+
+        cur_price = fetch_latest_price(tr["asset_id"], tr["is_swap"])
+        if cur_price is None:
+            continue
+
+        is_long = tr["direction"] == "LONG"
+        limit_p = float(tr["limit_price"])
+        tp_p = float(tr["tp_price"])
+        sl_p = float(tr["sl_price"])
+        prod = html.escape(tr["product"])
+        dir_cn = tr["direction_cn"]
+
+        if status == "PENDING":
+            # 超过 24 小时未成交自动过期
+            if now_ts - tr.get("published_at", now_ts) > 24 * 3600:
+                tr["status"] = "EXPIRED"
+                tr["closed_at"] = now_ts
+                changed = True
+                continue
+
+            filled = (cur_price <= limit_p) if is_long else (cur_price >= limit_p)
+            if filled:
+                tr["status"] = "OPEN"
+                tr["filled_at"] = now_ts
+                changed = True
+                msg = (
+                    f"⚡ <b>策略已成交上车</b>\n\n"
+                    f"产品：{prod}（{dir_cn}）\n"
+                    f"成交价：<code>{fmt_price(limit_p)}</code>\n"
+                    f"止盈：<code>{fmt_price(tp_p)}</code>  |  止损：<code>{fmt_price(sl_p)}</code>"
+                )
+                try:
+                    send_tg_message(token, channel_id, msg, thread_id=thread_id)
+                except Exception as exc:
+                    print(f"[WARN] 播报成交失败: {exc}", file=sys.stderr)
+
+        elif status == "OPEN":
+            hit_tp = (cur_price >= tp_p) if is_long else (cur_price <= tp_p)
+            hit_sl = (cur_price <= sl_p) if is_long else (cur_price >= sl_p)
+            if hit_tp:
+                tr["status"] = "WIN"
+                tr["closed_at"] = now_ts
+                tr["close_price"] = tp_p
+                changed = True
+                move_pct = abs(tp_p - limit_p) / limit_p * 100.0
+                msg = (
+                    f"✅ <b>策略精准止盈</b>\n\n"
+                    f"产品：{prod}（{dir_cn} {tr['leverage']}）\n"
+                    f"入场：<code>{fmt_price(limit_p)}</code> → 止盈：<code>{fmt_price(tp_p)}</code>\n"
+                    f"标的波幅：<b>+{move_pct:.2f}%</b> 🔥🔥🔥"
+                )
+                try:
+                    send_tg_message(token, channel_id, msg, thread_id=thread_id)
+                except Exception as exc:
+                    print(f"[WARN] 播报止盈失败: {exc}", file=sys.stderr)
+            elif hit_sl:
+                tr["status"] = "LOSS"
+                tr["closed_at"] = now_ts
+                tr["close_price"] = sl_p
+                changed = True
+                move_pct = abs(sl_p - limit_p) / limit_p * 100.0
+                msg = (
+                    f"🛑 <b>策略触达止损</b>\n\n"
+                    f"产品：{prod}（{dir_cn} {tr['leverage']}）\n"
+                    f"入场：<code>{fmt_price(limit_p)}</code> → 止损：<code>{fmt_price(sl_p)}</code>（-{move_pct:.2f}%）"
+                )
+                try:
+                    send_tg_message(token, channel_id, msg, thread_id=thread_id)
+                except Exception as exc:
+                    print(f"[WARN] 播报止损失败: {exc}", file=sys.stderr)
+
+    return changed
 
 
-def format_signal_card(sig: dict, demo_tag: bool = False) -> str:
-    a = sig["asset"]
-    is_long = sig["direction"] == "LONG"
-    dir_badge = "🟢 偏多参考 (LONG)" if is_long else "🔴 偏空参考 (SHORT)"
-    bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
-
-    header = "🚨 <b>稳健合约信号提醒</b>"
-    if demo_tag:
-        header = "🧪 <b>稳健合约信号提醒（首次实测演示）</b>"
-
-    lines = [
-        header,
-        f"📌 <b>{html.escape(a['label'])}</b>  |  {a['sector']}  |  {a['timeframe']}",
-        f"🧭 方向：<b>{dir_badge}</b>  (信号强度 {sig['score']}/100)",
-        f"💵 现价：<code>${fmt_price(sig['price'])}</code>（当期 {sig['bar_chg']:+.2f}%）",
-        "",
-        "<b>📐 参考合约点位（ATR + 结构位）</b>",
-        f"• 参考入场：<code>${fmt_price(sig['entry_low'])} ~ ${fmt_price(sig['entry_high'])}</code>",
-        f"• 止损位 SL：<code>${fmt_price(sig['sl'])}</code>（约 -{sig['sl_pct']:.2f}%）",
-        f"• 止盈 TP1：<code>${fmt_price(sig['tp1'])}</code>（1:1.5 减仓保本）",
-        f"• 止盈 TP2：<code>${fmt_price(sig['tp2'])}</code>（1:2.5 主目标 +{sig['tp2_pct']:.2f}%）",
-        f"• 止盈 TP3：<code>${fmt_price(sig['tp3'])}</code>（1:3.5 趋势博弈）",
-        "",
-        f"<b>🔍 触发依据</b>：{'；'.join(html.escape(r) for r in sig['reasons'])}",
-        f"📊 RSI(14)：<code>{sig['rsi']:.1f}</code>  |  量比：<code>{sig['vol_ratio']:.2f}x</code>",
+def build_weekly_report(state: dict) -> str | None:
+    now_ts = int(time.time())
+    week_ago = now_ts - 7 * 86400
+    closed = [
+        tr for tr in state.get("trades", {}).values()
+        if tr.get("status") in ("WIN", "LOSS") and tr.get("closed_at", 0) >= week_ago
     ]
-
-    if a.get("funding_rate") is not None:
-        fr = a["funding_rate"]
-        fr_note = "（多头偏拥挤）" if fr > 0.03 else ("（空头偏拥挤）" if fr < -0.02 else "（费率健康）")
-        lines.append(f"💸 资金费率：<code>{fr:+.4f}%</code> {fr_note}")
-
-    lines.extend([
-        "",
-        f"🕒 <code>{bj_now} (北京时间)</code>",
-    ])
-    return "\n".join(lines)
-
-
-def format_news_card(news_list: list[dict]) -> str:
-    bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    if not closed:
+        return None
+    wins = [t for t in closed if t["status"] == "WIN"]
+    losses = [t for t in closed if t["status"] == "LOSS"]
+    win_rate = len(wins) / len(closed) * 100.0
     lines = [
-        "🔥 <b>市场突发热点快讯雷达</b>",
-        f"🕒 <code>{bj_now} (北京时间)</code>",
+        "🏆 <b>本周合约策略战绩复盘</b>",
+        f"🕒 <code>{now_bj_str()} (北京时间)</code>",
+        "",
+        f"• 已结单总数：<b>{len(closed)} 单</b>",
+        f"• 止盈：<b>{len(wins)} 单</b>  |  止损：<b>{len(losses)} 单</b>",
+        f"• 本周胜率：<b>{win_rate:.1f}%</b>",
         "",
     ]
-    for idx, n in enumerate(news_list, 1):
-        tags = " ".join(f"#{html.escape(k)}" for k in n["matched"])
+    for t in closed[-10:]:
+        icon = "✅" if t["status"] == "WIN" else "🛑"
         lines.append(
-            f'{idx}. <a href="{html.escape(n["link"], quote=True)}">{html.escape(n["title"])}</a>\n'
-            f"   <i>命中：{tags}</i>"
+            f"{icon} {html.escape(t['product'])} {t['direction_cn']}："
+            f"{fmt_price(t['limit_price'])} → {fmt_price(t.get('close_price', t['limit_price']))}"
         )
     return "\n".join(lines)
 
 
-def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None) -> None:
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
+# ---------------- 5. 热点新闻、AI 一手源、宏观日历 ----------------
+
+def parse_rss_items(url: str, max_age_hours: float, limit: int = 8) -> list[dict]:
+    now_utc = datetime.now(timezone.utc)
+    out = []
+    try:
+        root = ET.fromstring(http_get_bytes(url, timeout=10))
+        items = root.findall(".//item")
+        # 兼容 Atom feed
+        if not items:
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            for entry in root.findall(".//atom:entry", ns)[:limit]:
+                title = (entry.findtext("atom:title", default="", namespaces=ns) or "").strip()
+                link_el = entry.find("atom:link", ns)
+                link = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
+                if title and link:
+                    out.append({"title": title, "link": link})
+            return out
+
+        for item in items:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub_raw = (item.findtext("pubDate") or "").strip()
+            if not title or not link:
+                continue
+            if pub_raw:
+                try:
+                    pub_dt = email.utils.parsedate_to_datetime(pub_raw)
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                    if (now_utc - pub_dt) > timedelta(hours=max_age_hours):
+                        continue
+                except Exception:
+                    pass
+            out.append({"title": title, "link": link})
+            if len(out) >= limit:
+                break
+    except Exception as exc:
+        print(f"[WARN] RSS 拉取失败 ({url[:50]}): {exc}", file=sys.stderr)
+    return out
+
+
+def scan_hot_news(state: dict, limit: int = 4) -> list[dict]:
+    custom_kw = os.getenv("HOT_KEYWORDS", "").strip()
+    keywords = [k.strip() for k in custom_kw.split(",") if k.strip()] if custom_kw else DEFAULT_HOT_KEYWORDS
+    feeds = list(HOT_NEWS_FEEDS)
+
+    # 支持通过环境变量 RSSHUB_URLS 扩展开源 RSSHub 节点（逗号分隔）
+    extra_rss = os.getenv("RSSHUB_URLS", "").strip()
+    if extra_rss:
+        for u in extra_rss.split(","):
+            if u.strip():
+                feeds.append(("RSSHub热点", u.strip(), False))
+
+    hits = []
+    seen = set()
+    for source_name, url, require_kw in feeds:
+        items = parse_rss_items(url, max_age_hours=3.0, limit=6)
+        for it in items:
+            title = it["title"]
+            nid = hashlib.sha1(title.encode("utf-8")).hexdigest()[:12]
+            if nid in state["news"] or nid in seen:
+                continue
+            t_low = title.lower()
+            matched = [k for k in keywords if k.lower() in t_low]
+            if require_kw and not matched:
+                continue
+            # 全球热搜流即使没命中金融词，若包含重磅头条也保留前 1 条
+            if not matched:
+                matched = [source_name]
+            seen.add(nid)
+            hits.append({
+                "id": nid,
+                "source": source_name,
+                "title": title,
+                "link": it["link"],
+                "matched": matched[:3],
+            })
+            if len(hits) >= limit:
+                return hits
+    return hits
+
+
+def scan_ai_frontier(state: dict, limit: int = 4) -> list[dict]:
+    hits = []
+    seen = set()
+
+    # 1. 官方博客一手源（OpenAI / Google AI / DeepMind）
+    for source_name, url in AI_OFFICIAL_FEEDS:
+        for it in parse_rss_items(url, max_age_hours=24.0, limit=3):
+            nid = hashlib.sha1(it["title"].encode("utf-8")).hexdigest()[:12]
+            if nid in state["ai_news"] or nid in seen:
+                continue
+            seen.add(nid)
+            hits.append({"id": nid, "source": source_name, "title": it["title"], "link": it["link"]})
+
+    # 2. Hacker News 高赞 AI / Codex / Gemini / Claude / Agent 讨论
+    try:
+        hn_url = (
+            "https://hn.algolia.com/api/v1/search_by_date"
+            "?query=OpenAI+OR+Codex+OR+Gemini+OR+Claude+OR+Anthropic+OR+Agent"
+            "&tags=story&numericFilters=points>80&hitsPerPage=5"
+        )
+        for h in http_get_json(hn_url, timeout=10).get("hits", []):
+            title = (h.get("title") or "").strip()
+            link = (h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}").strip()
+            pts = h.get("points", 0)
+            nid = hashlib.sha1(title.encode("utf-8")).hexdigest()[:12]
+            if not title or nid in state["ai_news"] or nid in seen:
+                continue
+            seen.add(nid)
+            hits.append({
+                "id": nid,
+                "source": f"HN 热议 ({pts}👍)",
+                "title": title,
+                "link": link,
+            })
+    except Exception as exc:
+        print(f"[WARN] HN AI 拉取失败: {exc}", file=sys.stderr)
+
+    # 3. GitHub 近 7 天飙升 AI 开源项目（过滤垃圾/NSFW 刷星仓库）
+    spam_words = ("uncensored", "adult", "nsfw", "nude", "porn", "adultes", "hot ai", "without all the annoying", "cracked")
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
+        gh_url = (
+            f"https://api.github.com/search/repositories"
+            f"?q=(ai+agent+OR+llm+OR+codex+OR+claude+OR+mcp)+created:>{since}&sort=stars&order=desc&per_page=8"
+        )
+        for repo in http_get_json(gh_url, timeout=10).get("items", []):
+            stars = repo.get("stargazers_count", 0)
+            if stars < 300:
+                continue
+            full_name = repo.get("full_name", "")
+            desc = (repo.get("description") or "").strip()[:80]
+            check_text = f"{full_name} {desc}".lower()
+            if any(sw in check_text for sw in spam_words):
+                continue
+            title = f"{full_name} (⭐{stars}): {desc}" if desc else f"{full_name} (⭐{stars})"
+            link = repo.get("html_url", "")
+            nid = hashlib.sha1(full_name.encode("utf-8")).hexdigest()[:12]
+            if nid in state["ai_news"] or nid in seen:
+                continue
+            seen.add(nid)
+            hits.append({"id": nid, "source": "GitHub AI 飙升", "title": title, "link": link})
+    except Exception as exc:
+        print(f"[WARN] GitHub AI 热榜拉取失败: {exc}", file=sys.stderr)
+
+    return hits[:limit]
+
+
+def scan_macro_calendar(state: dict) -> list[dict]:
+    """扫描本周美元高影响宏观事件，在发布前 20~35 分钟触发提前预警。"""
+    now_utc = datetime.now(timezone.utc)
+    alerts = []
+    try:
+        events = http_get_json(MACRO_CALENDAR_URL, timeout=10)
+        if not isinstance(events, list):
+            return []
+        for ev in events:
+            if ev.get("country") != "USD" or ev.get("impact") != "High":
+                continue
+            date_raw = ev.get("date", "")
+            title = ev.get("title", "").strip()
+            if not date_raw or not title:
+                continue
+            try:
+                ev_dt = datetime.fromisoformat(date_raw)
+                if ev_dt.tzinfo is None:
+                    ev_dt = ev_dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+
+            mins_left = (ev_dt - now_utc).total_seconds() / 60.0
+            if 15 <= mins_left <= 35:
+                ev_key = hashlib.sha1(f"{title}:{date_raw}".encode()).hexdigest()[:12]
+                if ev_key in state["macro_alerts"]:
+                    continue
+                cn_title = title
+                for k, v in MACRO_ZH_MAP.items():
+                    if k.lower() in title.lower():
+                        cn_title = f"{v} ({title})"
+                        break
+                alerts.append({
+                    "id": ev_key,
+                    "title": cn_title,
+                    "time_bj": ev_dt.astimezone(BJ_TZ).strftime("%H:%M"),
+                    "mins_left": int(round(mins_left)),
+                    "forecast": ev.get("forecast") or "-",
+                    "previous": ev.get("previous") or "-",
+                })
+    except Exception as exc:
+        print(f"[WARN] 宏观日历拉取失败: {exc}", file=sys.stderr)
+    return alerts
+
+
+# ---------------- 消息卡片模板（均无免责声明） ----------------
+
+def format_hot_news_card(items: list[dict]) -> str:
+    lines = [
+        "🔥 <b>全网热点 & 突发快讯</b>",
+        f"🕒 <code>{now_bj_str()} (北京时间)</code>",
+        "",
+    ]
+    for idx, n in enumerate(items, 1):
+        tags = " ".join(f"#{html.escape(k)}" for k in n["matched"])
+        lines.append(
+            f'{idx}. <a href="{html.escape(n["link"], quote=True)}">{html.escape(n["title"])}</a>\n'
+            f"   <i>{html.escape(n['source'])} · {tags}</i>"
+        )
+    return "\n".join(lines)
+
+
+def format_ai_frontier_card(items: list[dict]) -> str:
+    lines = [
+        "🤖 <b>AI 行业一手前沿动态</b>",
+        f"🕒 <code>{now_bj_str()} (北京时间)</code>",
+        "",
+    ]
+    for idx, n in enumerate(items, 1):
+        lines.append(
+            f'{idx}. <b>[{html.escape(n["source"])}]</b> '
+            f'<a href="{html.escape(n["link"], quote=True)}">{html.escape(n["title"])}</a>'
+        )
+    return "\n".join(lines)
+
+
+def format_macro_alert_card(alerts: list[dict]) -> str:
+    lines = [
+        "⏰ <b>重磅宏观数据提前预警</b>",
+        "",
+    ]
+    for a in alerts:
+        lines.append(
+            f"• <b>{html.escape(a['title'])}</b>\n"
+            f"  公布时间：<code>今天 {a['time_bj']} (北京时间，约 {a['mins_left']} 分钟后)</code>\n"
+            f"  预期：<code>{html.escape(a['forecast'])}</code>  |  前值：<code>{html.escape(a['previous'])}</code>"
+        )
+    lines.append("")
+    lines.append("⚡️ 即将进入高波动窗口，持仓请注意插针与止损保护。")
+    return "\n".join(lines)
+
+
+# ---------------- 6. 管理员私聊按钮审核 & 指令轮询线程 ----------------
+
+def send_strategy_for_approval(token: str, admin_chat_id: str, sig: dict, state: dict, state_path: Path) -> None:
+    sig_id = sig["sig_id"]
+    state["pending_approvals"][sig_id] = sig
+    save_state(state_path, state)
+    markup = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ 发布到公开频道", "callback_data": f"pub:{sig_id}"},
+                {"text": "❌ 放弃", "callback_data": f"rej:{sig_id}"},
+            ]
+        ]
     }
-    if thread_id:
-        payload["message_thread_id"] = int(thread_id)
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
-        if not res.get("ok"):
-            raise RuntimeError(f"Telegram API error: {res}")
+    send_tg_message(token, admin_chat_id, format_admin_review_card(sig), reply_markup=markup)
 
 
-# ---------------- 状态去重 ----------------
+def handle_callback(
+    token: str,
+    channel_id: str,
+    thread_id: str | None,
+    admin_chat_id: str,
+    cb: dict,
+    state: dict,
+    state_path: Path,
+) -> None:
+    cb_id = cb["id"]
+    from_id = str(cb.get("from", {}).get("id", ""))
+    if admin_chat_id and from_id != str(admin_chat_id):
+        tg_api(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "仅管理员可操作"})
+        return
 
-def load_state(path: Path) -> dict:
-    if path.exists():
+    data = cb.get("data", "")
+    msg = cb.get("message", {})
+    msg_chat_id = msg.get("chat", {}).get("id")
+    msg_id = msg.get("message_id")
+
+    if data.startswith("pub:"):
+        sig_id = data.split(":", 1)[1]
+        sig = state.get("pending_approvals", {}).pop(sig_id, None)
+        if not sig:
+            tg_api(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "该策略已处理或已过期"})
+            return
+        # 1. 发布极简格式到公开频道
+        send_tg_message(token, channel_id, format_public_strategy(sig), thread_id=thread_id)
+        # 2. 加入策略闭环追踪队列
+        sig["status"] = "PENDING"
+        sig["published_at"] = int(time.time())
+        state["trades"][sig_id] = sig
+        save_state(state_path, state)
+        tg_api(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "已发布到公开频道并开启止盈止损追踪！"})
+        if msg_chat_id and msg_id:
+            try:
+                tg_api(token, "editMessageReplyMarkup", {"chat_id": msg_chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                send_tg_message(token, msg_chat_id, f"✅ 已发布 <b>{html.escape(sig['product'])}</b> {sig['direction_cn']}策略到公开频道，后台已自动盯盘限价成交与止盈止损。")
+            except Exception:
+                pass
+
+    elif data.startswith("rej:"):
+        sig_id = data.split(":", 1)[1]
+        sig = state.get("pending_approvals", {}).pop(sig_id, None)
+        save_state(state_path, state)
+        tg_api(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "已放弃该策略"})
+        if msg_chat_id and msg_id:
+            try:
+                tg_api(token, "editMessageReplyMarkup", {"chat_id": msg_chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                name = html.escape(sig["product"]) if sig else sig_id
+                send_tg_message(token, msg_chat_id, f"❌ 已忽略 <b>{name}</b> 策略。")
+            except Exception:
+                pass
+
+
+def handle_admin_command(
+    token: str,
+    channel_id: str,
+    thread_id: str | None,
+    admin_chat_id: str,
+    text: str,
+    state: dict,
+    state_path: Path,
+) -> None:
+    cmd = text.strip().split()[0].lower()
+    if cmd == "/status":
+        pending_t = [t for t in state.get("trades", {}).values() if t.get("status") == "PENDING"]
+        open_t = [t for t in state.get("trades", {}).values() if t.get("status") == "OPEN"]
+        lines = [
+            "📡 <b>全能小助手运行状态</b>",
+            f"🕒 <code>{now_bj_str()} (北京时间)</code>",
+            f"• 监控标的：{len(OKX_SWAPS)} 个永续合约 + {len(US_STOCKS)} 只核心美股",
+            f"• 待你审核的策略：{len(state.get('pending_approvals', {}))} 条",
+            f"• 追踪中挂单（等待成交）：{len(pending_t)} 单",
+            f"• 追踪中持仓（盯止盈止损）：{len(open_t)} 单",
+        ]
+        for t in (pending_t + open_t)[:8]:
+            st = "挂单中" if t["status"] == "PENDING" else "持仓中"
+            lines.append(
+                f"  - [{st}] {html.escape(t['product'])} {t['direction_cn']} "
+                f"入:{fmt_price(t['limit_price'])} 盈:{fmt_price(t['tp_price'])} 损:{fmt_price(t['sl_price'])}"
+            )
+        send_tg_message(token, admin_chat_id, "\n".join(lines))
+
+    elif cmd == "/weekly":
+        rep = build_weekly_report(state)
+        send_tg_message(token, admin_chat_id, rep or "📊 近 7 天暂无已结单（触达止盈或止损）的追踪策略。")
+
+    elif cmd == "/test":
+        send_tg_message(token, admin_chat_id, "🔍 正在扫描当前最强标的，马上发一条实测审核卡片给你...")
+        cands = scan_all_markets()
+        if cands:
+            send_strategy_for_approval(token, admin_chat_id, cands[0], state, state_path)
+        else:
+            send_tg_message(token, admin_chat_id, "暂未拉取到可用行情，请稍后再试。")
+
+
+def telegram_bot_poller(
+    token: str,
+    channel_id: str,
+    thread_id: str | None,
+    admin_chat_id: str,
+    state_path: Path,
+) -> None:
+    """独立后台线程：实时监听管理员点击审核按钮和私聊指令。"""
+    while True:
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {"signals": {}, "news": {}}
+            state = load_state(state_path)
+            offset = int(state.get("update_offset", 0))
+            res = tg_api(
+                token,
+                "getUpdates",
+                {"offset": offset, "timeout": 25, "allowed_updates": ["callback_query", "message"]},
+                timeout=35,
+            )
+            updates = res.get("result", [])
+            if not updates:
+                continue
+            for upd in updates:
+                uid = upd["update_id"]
+                state = load_state(state_path)
+                state["update_offset"] = uid + 1
+                save_state(state_path, state)
+
+                if "callback_query" in upd:
+                    handle_callback(token, channel_id, thread_id, admin_chat_id, upd["callback_query"], state, state_path)
+                elif "message" in upd:
+                    m = upd["message"]
+                    from_chat = str(m.get("chat", {}).get("id", ""))
+                    txt = (m.get("text") or "").strip()
+                    if admin_chat_id and from_chat == str(admin_chat_id) and txt.startswith("/"):
+                        handle_admin_command(token, channel_id, thread_id, admin_chat_id, txt, state, state_path)
+        except Exception as exc:
+            print(f"[WARN] Telegram 轮询异常: {exc}", file=sys.stderr)
+            time.sleep(5)
 
 
-def save_state(path: Path, state: dict) -> None:
-    now_ts = int(time.time())
-    # 清理超过 48 小时的旧记录
-    state["signals"] = {k: v for k, v in state.get("signals", {}).items() if now_ts - v < 48 * 3600}
-    state["news"] = {k: v for k, v in state.get("news", {}).items() if now_ts - v < 48 * 3600}
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+# ---------------- 主扫描调度 ----------------
+
+def scan_all_markets() -> list[dict]:
+    candidates = []
+    for inst_id, short_n, cn_n, sec, lev, ratio in OKX_SWAPS:
+        asset = fetch_okx_swap(inst_id, short_n, cn_n, sec, lev, ratio)
+        if asset:
+            sig = evaluate_signal(asset)
+            if sig:
+                candidates.append(sig)
+    for ticker, short_n, cn_n, sec, lev, ratio in US_STOCKS:
+        asset = fetch_us_stock(ticker, short_n, cn_n, sec, lev, ratio)
+        if asset:
+            sig = evaluate_signal(asset)
+            if sig:
+                candidates.append(sig)
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    return candidates
 
 
-def run_once(args, state_path: Path) -> int:
+def run_cycle(
+    token: str,
+    channel_id: str,
+    thread_id: str | None,
+    admin_chat_id: str,
+    state_path: Path,
+    cooldown_hours: float,
+    tick: int,
+    dry_run: bool = False,
+    force_demo: bool = False,
+) -> None:
     state = load_state(state_path)
     now_ts = int(time.time())
-    cooldown_sec = args.cooldown_hours * 3600
+    cooldown_sec = cooldown_hours * 3600
+    changed = False
 
-    # 1. 扫描所有稳健标的
-    all_candidates = []
-    for inst_id, label, sector in OKX_SWAPS:
-        asset = fetch_okx_swap(inst_id, label, sector)
-        if asset:
-            sig = evaluate_signal(asset)
-            if sig:
-                all_candidates.append(sig)
+    # 1. 每轮检查已发布策略的限价成交 / 止盈 / 止损（非 dry-run）
+    if not dry_run:
+        if check_active_trades(token, channel_id, thread_id, state):
+            changed = True
 
-    for ticker, label, sector in US_STOCKS:
-        asset = fetch_us_stock(ticker, label, sector)
-        if asset:
-            sig = evaluate_signal(asset)
-            if sig:
-                all_candidates.append(sig)
+    # 2. 扫描主流资产合约策略 → 发给管理员私聊审核（绝不跳过审核直发公开频道）
+    candidates = scan_all_markets()
+    triggered = [s for s in candidates if s["triggered"]]
+    sent_approval = 0
+    for sig in triggered:
+        skey = f"{sig['asset_id']}:{sig['direction']}"
+        if force_demo or (now_ts - state["signals"].get(skey, 0) >= cooldown_sec):
+            if dry_run:
+                print("=" * 40)
+                print(format_admin_review_card(sig))
+                sent_approval += 1
+            elif admin_chat_id:
+                send_strategy_for_approval(token, admin_chat_id, sig, state, state_path)
+                state["signals"][skey] = now_ts
+                changed = True
+                sent_approval += 1
 
-    all_candidates.sort(key=lambda x: x["score"], reverse=True)
-
-    messages_to_send = []
-    triggered_sigs = [s for s in all_candidates if s["triggered"]]
-
-    for sig in triggered_sigs:
-        sig_key = f"{sig['asset']['id']}:{sig['direction']}"
-        last_sent = state["signals"].get(sig_key, 0)
-        if args.force or (now_ts - last_sent >= cooldown_sec):
-            messages_to_send.append(format_signal_card(sig))
-            state["signals"][sig_key] = now_ts
-
-    # 首次实测演示模式：如果当前恰好没有达到正式阈值的行情，挑得分最高的 1 个标的演示点位卡片
-    if args.force and not messages_to_send and all_candidates:
-        top_sig = all_candidates[0]
-        messages_to_send.append(format_signal_card(top_sig, demo_tag=True))
-
-    # 2. 扫描突发热点新闻
-    custom_kw = os.getenv("HOT_KEYWORDS", "").strip()
-    keywords = [k.strip() for k in custom_kw.split(",") if k.strip()] if custom_kw else DEFAULT_KEYWORDS
-    news_hits = fetch_hot_news(keywords, max_age_hours=24.0 if args.force else 3.0, limit=4)
-    fresh_news = [n for n in news_hits if args.force or n["id"] not in state["news"]]
-    if fresh_news:
-        messages_to_send.append(format_news_card(fresh_news))
-        for n in fresh_news:
-            state["news"][n["id"]] = now_ts
-
-    if not messages_to_send:
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] 当前无新触发的稳健合约信号或突发快讯，保持静默。")
-        return 0
-
-    if args.dry_run:
-        for m in messages_to_send:
+    if force_demo and sent_approval == 0 and candidates:
+        top_sig = candidates[0]
+        if dry_run:
             print("=" * 40)
-            print(m)
-        return 0
+            print(format_admin_review_card(top_sig))
+        elif admin_chat_id:
+            send_strategy_for_approval(token, admin_chat_id, top_sig, state, state_path)
+            changed = True
 
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    thread_id = os.getenv("TELEGRAM_MESSAGE_THREAD_ID", "").strip() or None
-    if not token or not chat_id:
-        print("缺少环境变量 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID", file=sys.stderr)
-        return 1
+    # 3. 全网热点 + 爆点新闻（每 3 分钟扫一次）→ 直发公开频道
+    if force_demo or tick % 3 == 0:
+        hot_items = scan_hot_news(state, limit=4)
+        if hot_items:
+            card = format_hot_news_card(hot_items)
+            if dry_run:
+                print("=" * 40)
+                print(card)
+            else:
+                send_tg_message(token, channel_id, card, thread_id=thread_id)
+                for n in hot_items:
+                    state["news"][n["id"]] = now_ts
+                changed = True
 
-    for m in messages_to_send:
-        send_telegram(token, chat_id, m, thread_id=thread_id)
-        time.sleep(1)
+    # 4. AI 一手前沿信源（每 10 分钟扫一次）→ 直发公开频道
+    if force_demo or tick % 10 == 0:
+        ai_items = scan_ai_frontier(state, limit=4)
+        if ai_items:
+            card = format_ai_frontier_card(ai_items)
+            if dry_run:
+                print("=" * 40)
+                print(card)
+            else:
+                send_tg_message(token, channel_id, card, thread_id=thread_id)
+                for n in ai_items:
+                    state["ai_news"][n["id"]] = now_ts
+                changed = True
 
-    save_state(state_path, state)
-    print(f"成功推送 {len(messages_to_send)} 条雷达消息到 Telegram！")
-    return 0
+    # 5. 重大宏观日历提前 30 分钟预警（每 5 分钟扫一次）→ 直发公开频道
+    if force_demo or tick % 5 == 0:
+        macro_alerts = scan_macro_calendar(state)
+        if macro_alerts:
+            card = format_macro_alert_card(macro_alerts)
+            if dry_run:
+                print("=" * 40)
+                print(card)
+            else:
+                send_tg_message(token, channel_id, card, thread_id=thread_id)
+                for a in macro_alerts:
+                    state["macro_alerts"][a["id"]] = now_ts
+                changed = True
+
+    # 6. 每周日北京时间 20:00 自动发策略战绩周报
+    now_bj = datetime.now(BJ_TZ)
+    week_key = now_bj.strftime("%Y-W%W")
+    if not dry_run and now_bj.weekday() == 6 and now_bj.hour == 20 and week_key not in state["weekly_sent"]:
+        rep = build_weekly_report(state)
+        if rep:
+            send_tg_message(token, channel_id, rep, thread_id=thread_id)
+        state["weekly_sent"][week_key] = now_ts
+        changed = True
+
+    if changed and not dry_run:
+        save_state(state_path, state)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="稳健标的合约信号 + 市场热点突发雷达")
+    parser = argparse.ArgumentParser(description="全能金融交易员 & AI 前沿 Telegram 小助手")
     parser.add_argument("--dry-run", action="store_true", help="只打印不发送")
-    parser.add_argument("--force", action="store_true", help="忽略冷却期；若无强信号则发送当前最强标的演示卡片")
-    parser.add_argument("--loop", action="store_true", help="常驻循环监控模式（适合本机/云服务器实时盯盘）")
-    parser.add_argument("--interval", type=int, default=60, help="常驻模式扫描间隔（秒），默认 60")
-    parser.add_argument("--cooldown-hours", type=float, default=4.0, help="同一标的同方向防刷屏冷却小时数，默认 4")
-    parser.add_argument("--state-file", default=".radar_state.json", help="去重状态文件路径")
+    parser.add_argument("--force", action="store_true", help="强制触发一次实测")
+    parser.add_argument("--loop", action="store_true", help="24 小时常驻监控模式")
+    parser.add_argument("--interval", type=int, default=60, help="行情扫描间隔（秒），默认 60")
+    parser.add_argument("--cooldown-hours", type=float, default=4.0, help="同一标的同方向冷却小时数")
+    parser.add_argument("--state-file", default=".radar_state.json", help="状态持久化文件")
     args = parser.parse_args()
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    channel_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    thread_id = os.getenv("TELEGRAM_MESSAGE_THREAD_ID", "").strip() or None
+    admin_chat_id = os.getenv("ADMIN_CHAT_ID", "").strip()
+
+    if not args.dry_run and (not token or not channel_id):
+        print("缺少环境变量 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID", file=sys.stderr)
+        return 1
 
     state_path = Path(args.state_file)
     if not args.loop:
-        return run_once(args, state_path)
+        run_cycle(token, channel_id, thread_id, admin_chat_id, state_path, args.cooldown_hours, tick=0, dry_run=args.dry_run, force_demo=args.force)
+        return 0
 
-    print(f"启动实时雷达常驻模式，每 {args.interval} 秒扫描一次（按 Ctrl+C 退出）...")
+    print(f"启动全能小助手常驻模式（间隔 {args.interval} 秒，管理员审核={admin_chat_id or '未配置'}）...")
+    if admin_chat_id:
+        t = threading.Thread(
+            target=telegram_bot_poller,
+            args=(token, channel_id, thread_id, admin_chat_id, state_path),
+            daemon=True,
+        )
+        t.start()
+
+    tick = 0
     while True:
         try:
-            run_once(args, state_path)
+            run_cycle(token, channel_id, thread_id, admin_chat_id, state_path, args.cooldown_hours, tick=tick, dry_run=False, force_demo=False)
         except Exception as exc:
             print(f"[ERROR] 本轮扫描异常: {exc}", file=sys.stderr)
+        tick += 1
         time.sleep(max(args.interval, 15))
 
 
