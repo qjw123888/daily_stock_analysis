@@ -12,6 +12,8 @@
    - 本地支持 `--loop --interval 60` 秒级/分钟级常驻监控；GitHub Actions 支持每 15 分钟巡检并自动去重。
 """
 
+from __future__ import annotations
+
 import argparse
 import email.utils
 import hashlib
