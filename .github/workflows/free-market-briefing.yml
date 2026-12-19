@@ -1,0 +1,39 @@
+name: 免费美股与加密行情定时推送 (Telegram)
+
+on:
+  schedule:
+    # 北京时间 08:30（美股收盘复盘 + 隔夜加密行情）
+    - cron: '30 0 * * *'
+    # 北京时间 21:00（美股盘前 + 加密晚间速报）
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+    inputs:
+      stocks:
+        description: '临时指定美股代码（逗号分隔，留空使用 Secrets.STOCK_LIST）'
+        required: false
+        default: ''
+      crypto:
+        description: '临时指定加密币种（逗号分隔，留空默认 BTC,ETH,SOL）'
+        required: false
+        default: ''
+
+jobs:
+  send-briefing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run zero-API market briefing and push to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
+          STOCK_LIST: ${{ inputs.stocks != '' && inputs.stocks || secrets.STOCK_LIST }}
+          CRYPTO_LIST: ${{ inputs.crypto != '' && inputs.crypto || secrets.CRYPTO_LIST }}
+        run: python3 scripts/free_market_briefing.py
