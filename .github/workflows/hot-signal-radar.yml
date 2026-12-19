@@ -1,10 +1,6 @@
 name: 稳健合约点位与热点突发雷达 (Telegram)
 
 on:
-  schedule:
-    # 每 15 分钟自动巡检一次（有信号/突发新闻才发送，无行情静默）
-    # 如已在自己的 24h VPS 上运行 --loop 常驻模式，可在 Actions 页面 Disable 本工作流避免重复
-    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       force:
