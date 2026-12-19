@@ -1,11 +1,6 @@
 name: 免费美股与加密行情定时推送 (Telegram)
 
 on:
-  schedule:
-    # 北京时间 08:30（美股收盘复盘 + 隔夜加密行情）
-    - cron: '30 0 * * *'
-    # 北京时间 21:00（美股盘前 + 加密晚间速报）
-    - cron: '0 13 * * *'
   workflow_dispatch:
     inputs:
       stocks:

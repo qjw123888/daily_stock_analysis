@@ -1,0 +1,53 @@
+name: 稳健合约点位与热点突发雷达 (Telegram)
+
+on:
+  schedule:
+    # 每 15 分钟自动巡检一次（有信号/突发新闻才发送，无行情静默）
+    # 如已在自己的 24h VPS 上运行 --loop 常驻模式，可在 Actions 页面 Disable 本工作流避免重复
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制发送一次演示信号与最新热点（true/false）'
+        required: false
+        default: 'true'
+
+jobs:
+  radar-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore dedup state cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .radar_state.json
+          key: radar-state-${{ github.run_id }}
+          restore-keys: |
+            radar-state-
+
+      - name: Run hot signal radar
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
+          HOT_KEYWORDS: ${{ secrets.HOT_KEYWORDS }}
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            python3 scripts/hot_signal_radar.py --force
+          else
+            python3 scripts/hot_signal_radar.py
+          fi
+
+      - name: Save dedup state cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .radar_state.json
+          key: radar-state-${{ github.run_id }}
