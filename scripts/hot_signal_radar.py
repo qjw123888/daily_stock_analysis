@@ -459,7 +459,6 @@ def format_signal_card(sig: dict, demo_tag: bool = False) -> str:
     lines.extend([
         "",
         f"🕒 <code>{bj_now} (北京时间)</code>",
-        "<i>⚠️ 建议严格轻仓低杠杆（2-5x）并带止损；本消息为量化技术信号，不构成投资建议。</i>",
     ])
     return "\n".join(lines)
 
@@ -477,8 +476,6 @@ def format_news_card(news_list: list[dict]) -> str:
             f'{idx}. <a href="{html.escape(n["link"], quote=True)}">{html.escape(n["title"])}</a>\n'
             f"   <i>命中：{tags}</i>"
         )
-    lines.append("")
-    lines.append("<i>⚠️ 突发消息盘波动剧烈，切勿盲目追高，注意控制杠杆与止损。</i>")
     return "\n".join(lines)
 
 
