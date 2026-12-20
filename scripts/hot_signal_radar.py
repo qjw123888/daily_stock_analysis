@@ -483,22 +483,58 @@ def evaluate_signal(asset: dict) -> dict | None:
         elif direction == "SHORT" and 30 <= rsi <= 50:
             score += 15
 
-    # 按各品种实时 ATR 波动率自适应计算限价点位、止盈、止损
-    # 限价单小幅回踩入场（提高盈亏比），止损约 1.2*ATR（且按品种做合理上下限保护），止盈 2.0*风险距离
-    min_sl_pct = 0.008 if is_swap else 0.025
-    max_sl_pct = 0.035 if is_swap else 0.080
-    raw_sl_dist = max(atr * 1.2, price * min_sl_pct)
-    sl_dist = min(raw_sl_dist, price * max_sl_pct)
-    pullback = min(atr * 0.25, sl_dist * 0.25)
+    # 按各品种真实日内波动率分档控制入场区间、止盈区间与止损位
+    asset_id_up = asset["id"].upper()
+    if not is_swap:
+        # 美股（20X）：日内振幅约 3%~5%，收紧止损 1.8%~2.2%，止盈区间 +2.5%~+4.5%
+        sl_min, sl_max = 0.018, 0.022
+        tp1_min, tp1_max = 0.025, 0.032
+        tp2_min, tp2_max = 0.038, 0.045
+        entry_half = 0.004
+        atr_scale = 0.50
+    elif asset_id_up.startswith("XAU"):
+        # 现货黄金（100X）：止损 0.5%~0.7%，止盈区间 +0.8%~+1.4%
+        sl_min, sl_max = 0.005, 0.007
+        tp1_min, tp1_max = 0.008, 0.010
+        tp2_min, tp2_max = 0.012, 0.014
+        entry_half = 0.0015
+        atr_scale = 1.00
+    elif asset_id_up.startswith("XAG"):
+        # 现货白银（50X）：止损 0.9%~1.3%，止盈区间 +1.5%~+2.5%
+        sl_min, sl_max = 0.009, 0.013
+        tp1_min, tp1_max = 0.015, 0.019
+        tp2_min, tp2_max = 0.021, 0.025
+        entry_half = 0.0025
+        atr_scale = 1.00
+    else:
+        # 加密主流币（BTC/ETH/SOL/BNB/XRP，50X~100X）：止损 1.0%~1.5%，止盈区间 +1.5%~+2.5%
+        sl_min, sl_max = 0.010, 0.015
+        tp1_min, tp1_max = 0.015, 0.019
+        tp2_min, tp2_max = 0.021, 0.025
+        entry_half = 0.003
+        atr_scale = 1.00
+
+    atr_pct = (atr / price) * atr_scale if price else sl_min
+    sl_pct = min(max(atr_pct, sl_min), sl_max)
+    tp1_pct = min(max(sl_pct * 1.4, tp1_min), tp1_max)
+    tp2_pct = min(max(sl_pct * 2.0, tp2_min), tp2_max)
 
     if direction == "LONG":
-        limit_price = price - pullback
-        sl_price = limit_price - sl_dist
-        tp_price = limit_price + sl_dist * 2.0
+        # 做多：现价小幅回踩区间挂单
+        entry_low = price * (1.0 - entry_half * 2.0)
+        entry_high = price * (1.0 - entry_half * 0.3)
+        entry_mid = (entry_low + entry_high) / 2.0
+        sl_price = entry_mid * (1.0 - sl_pct)
+        tp1_price = entry_mid * (1.0 + tp1_pct)
+        tp2_price = entry_mid * (1.0 + tp2_pct)
     else:
-        limit_price = price + pullback
-        sl_price = limit_price + sl_dist
-        tp_price = limit_price - sl_dist * 2.0
+        # 做空：现价小幅反弹区间挂单
+        entry_low = price * (1.0 + entry_half * 0.3)
+        entry_high = price * (1.0 + entry_half * 2.0)
+        entry_mid = (entry_low + entry_high) / 2.0
+        sl_price = entry_mid * (1.0 + sl_pct)
+        tp1_price = entry_mid * (1.0 - tp1_pct)
+        tp2_price = entry_mid * (1.0 - tp2_pct)
 
     sig_id = hashlib.sha1(f"{asset['id']}:{direction}:{int(time.time())}".encode()).hexdigest()[:10]
     return {
@@ -514,8 +550,12 @@ def evaluate_signal(asset: dict) -> dict | None:
         "leverage": asset["leverage"],
         "pos_ratio": asset["pos_ratio"],
         "price": price,
-        "limit_price": limit_price,
-        "tp_price": tp_price,
+        "entry_low": entry_low,
+        "entry_high": entry_high,
+        "limit_price": entry_mid,
+        "tp1_price": tp1_price,
+        "tp2_price": tp2_price,
+        "tp_price": tp2_price,
         "sl_price": sl_price,
         "bar_chg": bar_chg,
         "rsi": rsi,
@@ -529,15 +569,19 @@ def evaluate_signal(asset: dict) -> dict | None:
 
 
 def format_public_strategy(sig: dict) -> str:
-    """用户指定的极简交易员公开频道发单格式。"""
+    """用户指定的极简交易员公开频道发单格式（含入场区间与分批止盈区间）。"""
+    e_low = sig.get("entry_low", sig["limit_price"])
+    e_high = sig.get("entry_high", sig["limit_price"])
+    tp1 = sig.get("tp1_price", sig["tp_price"])
+    tp2 = sig.get("tp2_price", sig["tp_price"])
     return (
         "合约策略\n\n"
         f"具体产品：{html.escape(sig['product'])}\n\n"
         f"进行方向：{sig['direction_cn']}\n\n"
         f"全仓杠杆：{sig['leverage']}\n\n"
         f"开仓比例：{sig['pos_ratio']}\n\n"
-        f"限价单点位：{fmt_price(sig['limit_price'])}\n\n"
-        f"止盈点位：{fmt_price(sig['tp_price'])}\n\n"
+        f"限价入场区间：{fmt_price(e_low)} - {fmt_price(e_high)}\n\n"
+        f"止盈区间：{fmt_price(tp1)} - {fmt_price(tp2)}\n\n"
         f"止损点位：{fmt_price(sig['sl_price'])}\n\n"
         "🔥🔥🔥🔥🔥"
     )
@@ -560,7 +604,7 @@ def format_admin_review_card(sig: dict) -> str:
 # ---------------- 4. 策略闭环追踪与战绩周报 ----------------
 
 def check_active_trades(token: str, channel_id: str, thread_id: str | None, state: dict) -> bool:
-    """检查已发布的挂单/持仓是否触及限价入场、止盈或止损，并自动在公开频道播报。"""
+    """检查已发布的挂单/持仓是否触及入场区间、第一/最终止盈或止损，并自动在公开频道播报。"""
     changed = False
     now_ts = int(time.time())
     trades = state.get("trades", {})
@@ -575,8 +619,11 @@ def check_active_trades(token: str, channel_id: str, thread_id: str | None, stat
             continue
 
         is_long = tr["direction"] == "LONG"
+        e_low = float(tr.get("entry_low", tr["limit_price"]))
+        e_high = float(tr.get("entry_high", tr["limit_price"]))
         limit_p = float(tr["limit_price"])
-        tp_p = float(tr["tp_price"])
+        tp1_p = float(tr.get("tp1_price", tr["tp_price"]))
+        tp2_p = float(tr.get("tp2_price", tr["tp_price"]))
         sl_p = float(tr["sl_price"])
         prod = html.escape(tr["product"])
         dir_cn = tr["direction_cn"]
@@ -589,16 +636,18 @@ def check_active_trades(token: str, channel_id: str, thread_id: str | None, stat
                 changed = True
                 continue
 
-            filled = (cur_price <= limit_p) if is_long else (cur_price >= limit_p)
+            # 价格落入限价入场区间即判定成交上车
+            filled = (cur_price <= e_high) if is_long else (cur_price >= e_low)
             if filled:
                 tr["status"] = "OPEN"
                 tr["filled_at"] = now_ts
+                tr["filled_price"] = cur_price
                 changed = True
                 msg = (
                     f"⚡ <b>策略已成交上车</b>\n\n"
-                    f"产品：{prod}（{dir_cn}）\n"
-                    f"成交价：<code>{fmt_price(limit_p)}</code>\n"
-                    f"止盈：<code>{fmt_price(tp_p)}</code>  |  止损：<code>{fmt_price(sl_p)}</code>"
+                    f"产品：{prod}（{dir_cn} {tr['leverage']}）\n"
+                    f"触发入场价：<code>{fmt_price(cur_price)}</code>\n"
+                    f"止盈区间：<code>{fmt_price(tp1_p)} - {fmt_price(tp2_p)}</code>  |  止损：<code>{fmt_price(sl_p)}</code>"
                 )
                 try:
                     send_tg_message(token, channel_id, msg, thread_id=thread_id)
@@ -606,35 +655,62 @@ def check_active_trades(token: str, channel_id: str, thread_id: str | None, stat
                     print(f"[WARN] 播报成交失败: {exc}", file=sys.stderr)
 
         elif status == "OPEN":
-            hit_tp = (cur_price >= tp_p) if is_long else (cur_price <= tp_p)
+            base_p = float(tr.get("filled_price", limit_p))
+            hit_tp2 = (cur_price >= tp2_p) if is_long else (cur_price <= tp2_p)
+            hit_tp1 = (cur_price >= tp1_p) if is_long else (cur_price <= tp1_p)
             hit_sl = (cur_price <= sl_p) if is_long else (cur_price >= sl_p)
-            if hit_tp:
+
+            if hit_tp2:
                 tr["status"] = "WIN"
                 tr["closed_at"] = now_ts
-                tr["close_price"] = tp_p
+                tr["close_price"] = tp2_p
                 changed = True
-                move_pct = abs(tp_p - limit_p) / limit_p * 100.0
+                move_pct = abs(tp2_p - base_p) / base_p * 100.0
                 msg = (
-                    f"✅ <b>策略精准止盈</b>\n\n"
+                    f"🎯 <b>精准打满止盈区间</b>\n\n"
                     f"产品：{prod}（{dir_cn} {tr['leverage']}）\n"
-                    f"入场：<code>{fmt_price(limit_p)}</code> → 止盈：<code>{fmt_price(tp_p)}</code>\n"
+                    f"入场：<code>{fmt_price(base_p)}</code> → 最终止盈：<code>{fmt_price(tp2_p)}</code>\n"
                     f"标的波幅：<b>+{move_pct:.2f}%</b> 🔥🔥🔥"
                 )
                 try:
                     send_tg_message(token, channel_id, msg, thread_id=thread_id)
                 except Exception as exc:
-                    print(f"[WARN] 播报止盈失败: {exc}", file=sys.stderr)
-            elif hit_sl:
-                tr["status"] = "LOSS"
-                tr["closed_at"] = now_ts
-                tr["close_price"] = sl_p
+                    print(f"[WARN] 播报最终止盈失败: {exc}", file=sys.stderr)
+
+            elif hit_tp1 and not tr.get("tp1_hit"):
+                tr["tp1_hit"] = True
                 changed = True
-                move_pct = abs(sl_p - limit_p) / limit_p * 100.0
+                move_pct = abs(tp1_p - base_p) / base_p * 100.0
                 msg = (
-                    f"🛑 <b>策略触达止损</b>\n\n"
+                    f"✅ <b>触及第一止盈目标</b>\n\n"
                     f"产品：{prod}（{dir_cn} {tr['leverage']}）\n"
-                    f"入场：<code>{fmt_price(limit_p)}</code> → 止损：<code>{fmt_price(sl_p)}</code>（-{move_pct:.2f}%）"
+                    f"入场：<code>{fmt_price(base_p)}</code> → TP1：<code>{fmt_price(tp1_p)}</code>（<b>+{move_pct:.2f}%</b>）\n"
+                    f"💡 可减仓落袋并移动止损至保本，剩余仓位看 <code>{fmt_price(tp2_p)}</code> 🔥"
                 )
+                try:
+                    send_tg_message(token, channel_id, msg, thread_id=thread_id)
+                except Exception as exc:
+                    print(f"[WARN] 播报第一止盈失败: {exc}", file=sys.stderr)
+
+            elif hit_sl:
+                tr["closed_at"] = now_ts
+                if tr.get("tp1_hit"):
+                    tr["status"] = "WIN"
+                    tr["close_price"] = base_p
+                    msg = (
+                        f"✅ <b>剩余仓位保本离场</b>\n\n"
+                        f"产品：{prod}（{dir_cn}）已先落袋第一止盈 <code>{fmt_price(tp1_p)}</code>"
+                    )
+                else:
+                    tr["status"] = "LOSS"
+                    tr["close_price"] = sl_p
+                    move_pct = abs(sl_p - base_p) / base_p * 100.0
+                    msg = (
+                        f"🛑 <b>策略触达止损</b>\n\n"
+                        f"产品：{prod}（{dir_cn} {tr['leverage']}）\n"
+                        f"入场：<code>{fmt_price(base_p)}</code> → 止损：<code>{fmt_price(sl_p)}</code>（-{move_pct:.2f}%）"
+                    )
+                changed = True
                 try:
                     send_tg_message(token, channel_id, msg, thread_id=thread_id)
                 except Exception as exc:
