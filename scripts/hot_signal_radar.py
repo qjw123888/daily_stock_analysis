@@ -23,6 +23,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -791,24 +792,139 @@ def parse_rss_items(url: str, max_age_hours: float, limit: int = 8) -> list[dict
     return out
 
 
-def scan_hot_news(state: dict, limit: int = 4) -> list[dict]:
+def strip_html_tags(raw: str) -> str:
+    txt = re.sub(r"<br\s*/?>", "\n", raw, flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    txt = html.unescape(txt)
+    return re.sub(r"[ \t]+", " ", txt).strip()
+
+
+def clean_rss_title(title: str) -> str:
+    """去掉 Google News 标题末尾的 ' - 媒体名' 后缀。"""
+    cleaned = re.sub(r"\s+[-—|]\s+[^-—|]{2,20}$", "", title.strip())
+    return cleaned.strip() or title.strip()
+
+
+def fetch_jin10_flash(limit: int = 12) -> list[dict]:
+    """拉取金十数据 7x24 实时快讯（免费公开接口）。"""
+    out = []
+    try:
+        req = urllib.request.Request(
+            "https://flash-api.jin10.com/get_flash_list?channel=-8200&vip=1",
+            headers={
+                "User-Agent": USER_AGENT,
+                "x-app-id": "bVBF4FyRTn5NJF5n",
+                "x-version": "1.0.0",
+                "Origin": "https://www.jin10.com",
+                "Referer": "https://www.jin10.com/",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8")).get("data", [])
+
+        for item in data[:limit]:
+            raw_content = (item.get("data") or {}).get("content", "")
+            text = strip_html_tags(raw_content)
+            if not text or len(text) < 12:
+                continue
+            important = int(item.get("important") or 0)
+            m = re.match(r"^【([^】]{4,80})】\s*(.*)$", text, flags=re.DOTALL)
+            if m:
+                title = m.group(1).strip()
+                body = re.sub(r"^金十数据\d+月\d+日讯[，,：:\s]*", "", m.group(2).strip())
+            else:
+                body = re.sub(r"^金十数据\d+月\d+日讯[，,：:\s]*", "", text)
+                title = body[:48] + ("…" if len(body) > 48 else "")
+            out.append({
+                "source": "金十数据",
+                "title": title,
+                "body": body[:220],
+                "important": important == 1,
+            })
+    except Exception as exc:
+        print(f"[WARN] 金十数据快讯拉取失败: {exc}", file=sys.stderr)
+    return out
+
+
+def fetch_odaily_flash(limit: int = 10) -> list[dict]:
+    """拉取星球日报（Odaily）7x24 实时加密快讯。"""
+    out = []
+    try:
+        html_txt = http_get_bytes("https://www.odaily.news/zh-CN/newsflash", timeout=10).decode("utf-8", errors="ignore")
+        # 提取每一条 <p>Odaily星球日报讯 ...</p> 快讯正文
+        matches = re.findall(r"<p>Odaily星球日报讯\s*(.*?)</p>", html_txt, flags=re.DOTALL)
+        seen_local = set()
+        for raw in matches:
+            body = strip_html_tags(raw)
+            if not body or len(body) < 15 or body in seen_local:
+                continue
+            seen_local.add(body)
+            # 取第一句作为标题，其余作为正文
+            parts = re.split(r"(?<=[。！？])", body, maxsplit=1)
+            first = parts[0].strip()
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if len(first) <= 65 and rest:
+                title, content = first.rstrip("。"), rest[:220]
+            else:
+                title, content = "", body[:240]
+            out.append({
+                "source": "星球日报",
+                "title": title or body,
+                "body": content if title else "",
+                "important": True,  # 星球日报本身就是高纯度加密/金融快讯
+            })
+            if len(out) >= limit:
+                break
+    except Exception as exc:
+        print(f"[WARN] 星球日报快讯拉取失败: {exc}", file=sys.stderr)
+    return out
+
+
+def scan_hot_news(state: dict, limit: int = 3) -> list[dict]:
     custom_kw = os.getenv("HOT_KEYWORDS", "").strip()
     keywords = [k.strip() for k in custom_kw.split(",") if k.strip()] if custom_kw else DEFAULT_HOT_KEYWORDS
-    feeds = list(HOT_NEWS_FEEDS)
 
-    # 支持通过环境变量 RSSHUB_URLS 扩展开源 RSSHub 节点（逗号分隔）
+    hits = []
+    seen = set()
+
+    # 1. 优先抓取：星球日报 + 金十数据（高纯度中文实时快讯）
+    for item in fetch_odaily_flash(limit=8) + fetch_jin10_flash(limit=12):
+        full_text = f"{item['title']} {item['body']}"
+        nid = hashlib.sha1(item["title"].encode("utf-8")).hexdigest()[:12]
+        if nid in state["news"] or nid in seen:
+            continue
+        t_low = full_text.lower()
+        matched = [k for k in keywords if k.lower() in t_low]
+        # 金十数据非重要快讯必须命中金融/宏观/科技关键词，避免推无关地方新闻
+        if item["source"] == "金十数据" and not item["important"] and not matched:
+            continue
+        if item["source"] == "星球日报" and not matched:
+            # 星球日报如未命中核心词，至少包含常见主流资产/机构词
+            crypto_core = ("btc", "eth", "sol", "比特币", "以太坊", "美股", "黄金", "etf", "sec", "美联储", "特朗普", "马斯克", "ai", "交易所", "牌照", "稳定币")
+            if not any(w in t_low for w in crypto_core):
+                continue
+        seen.add(nid)
+        hits.append({
+            "id": nid,
+            "source": item["source"],
+            "title": item["title"],
+            "body": item["body"],
+        })
+        if len(hits) >= limit:
+            return hits
+
+    # 2. 补充抓取：Google News 金融/科技/全球重大爆点 + 可选 RSSHub
+    feeds = list(HOT_NEWS_FEEDS)
     extra_rss = os.getenv("RSSHUB_URLS", "").strip()
     if extra_rss:
         for u in extra_rss.split(","):
             if u.strip():
                 feeds.append(("RSSHub热点", u.strip(), False))
 
-    hits = []
-    seen = set()
     for source_name, url, require_kw in feeds:
-        items = parse_rss_items(url, max_age_hours=3.0, limit=6)
+        items = parse_rss_items(url, max_age_hours=3.0, limit=5)
         for it in items:
-            title = it["title"]
+            title = clean_rss_title(it["title"])
             nid = hashlib.sha1(title.encode("utf-8")).hexdigest()[:12]
             if nid in state["news"] or nid in seen:
                 continue
@@ -816,23 +932,19 @@ def scan_hot_news(state: dict, limit: int = 4) -> list[dict]:
             matched = [k for k in keywords if k.lower() in t_low]
             if require_kw and not matched:
                 continue
-            # 全球热搜流即使没命中金融词，若包含重磅头条也保留前 1 条
-            if not matched:
-                matched = [source_name]
             seen.add(nid)
             hits.append({
                 "id": nid,
                 "source": source_name,
                 "title": title,
-                "link": it["link"],
-                "matched": matched[:3],
+                "body": "",
             })
             if len(hits) >= limit:
                 return hits
     return hits
 
 
-def scan_ai_frontier(state: dict, limit: int = 4) -> list[dict]:
+def scan_ai_frontier(state: dict, limit: int = 3) -> list[dict]:
     hits = []
     seen = set()
 
@@ -843,7 +955,7 @@ def scan_ai_frontier(state: dict, limit: int = 4) -> list[dict]:
             if nid in state["ai_news"] or nid in seen:
                 continue
             seen.add(nid)
-            hits.append({"id": nid, "source": source_name, "title": it["title"], "link": it["link"]})
+            hits.append({"id": nid, "source": source_name, "title": it["title"]})
 
     # 2. Hacker News 高赞 AI / Codex / Gemini / Claude / Agent 讨论
     try:
@@ -854,18 +966,11 @@ def scan_ai_frontier(state: dict, limit: int = 4) -> list[dict]:
         )
         for h in http_get_json(hn_url, timeout=10).get("hits", []):
             title = (h.get("title") or "").strip()
-            link = (h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}").strip()
-            pts = h.get("points", 0)
             nid = hashlib.sha1(title.encode("utf-8")).hexdigest()[:12]
             if not title or nid in state["ai_news"] or nid in seen:
                 continue
             seen.add(nid)
-            hits.append({
-                "id": nid,
-                "source": f"HN 热议 ({pts}👍)",
-                "title": title,
-                "link": link,
-            })
+            hits.append({"id": nid, "source": "HN 热议", "title": title})
     except Exception as exc:
         print(f"[WARN] HN AI 拉取失败: {exc}", file=sys.stderr)
 
@@ -882,17 +987,18 @@ def scan_ai_frontier(state: dict, limit: int = 4) -> list[dict]:
             if stars < 300:
                 continue
             full_name = repo.get("full_name", "")
-            desc = (repo.get("description") or "").strip()[:80]
+            desc = (repo.get("description") or "").strip()
+            if len(desc) > 120:
+                desc = desc[:120].rsplit(" ", 1)[0] + "…"
             check_text = f"{full_name} {desc}".lower()
             if any(sw in check_text for sw in spam_words):
                 continue
-            title = f"{full_name} (⭐{stars}): {desc}" if desc else f"{full_name} (⭐{stars})"
-            link = repo.get("html_url", "")
+            title = f"{full_name}（⭐{stars}）：{desc}" if desc else f"{full_name}（⭐{stars}）"
             nid = hashlib.sha1(full_name.encode("utf-8")).hexdigest()[:12]
             if nid in state["ai_news"] or nid in seen:
                 continue
             seen.add(nid)
-            hits.append({"id": nid, "source": "GitHub AI 飙升", "title": title, "link": link})
+            hits.append({"id": nid, "source": "GitHub AI", "title": title})
     except Exception as exc:
         print(f"[WARN] GitHub AI 热榜拉取失败: {exc}", file=sys.stderr)
 
@@ -944,34 +1050,36 @@ def scan_macro_calendar(state: dict) -> list[dict]:
     return alerts
 
 
-# ---------------- 消息卡片模板（均无免责声明） ----------------
+# ---------------- 消息卡片模板（纯文本极简风，无链接、无免责声明） ----------------
 
 def format_hot_news_card(items: list[dict]) -> str:
-    lines = [
-        "🔥 <b>全网热点 & 突发快讯</b>",
-        f"🕒 <code>{now_bj_str()} (北京时间)</code>",
-        "",
-    ]
-    for idx, n in enumerate(items, 1):
-        tags = " ".join(f"#{html.escape(k)}" for k in n["matched"])
-        lines.append(
-            f'{idx}. <a href="{html.escape(n["link"], quote=True)}">{html.escape(n["title"])}</a>\n'
-            f"   <i>{html.escape(n['source'])} · {tags}</i>"
-        )
-    return "\n".join(lines)
+    if len(items) == 1:
+        n = items[0]
+        title = html.escape(n["title"])
+        body = html.escape(n.get("body", "").strip())
+        if body and body != title and not body.startswith(title[:20]):
+            return f"<b>【快讯】{title}</b>\n\n{body}"
+        return f"<b>【快讯】{body or title}</b>"
+
+    lines = ["<b>【市场快讯】</b>", ""]
+    for n in items:
+        title = html.escape(n["title"])
+        body = html.escape(n.get("body", "").strip())
+        if body and body != title and len(body) <= 140 and not body.startswith(title[:20]):
+            lines.append(f"▪ <b>{title}</b>\n{body}")
+        else:
+            lines.append(f"▪ <b>{title}</b>")
+    return "\n\n".join(lines[:1]) + "\n\n" + "\n\n".join(lines[2:])
 
 
 def format_ai_frontier_card(items: list[dict]) -> str:
-    lines = [
-        "🤖 <b>AI 行业一手前沿动态</b>",
-        f"🕒 <code>{now_bj_str()} (北京时间)</code>",
-        "",
-    ]
-    for idx, n in enumerate(items, 1):
-        lines.append(
-            f'{idx}. <b>[{html.escape(n["source"])}]</b> '
-            f'<a href="{html.escape(n["link"], quote=True)}">{html.escape(n["title"])}</a>'
-        )
+    if len(items) == 1:
+        n = items[0]
+        return f"<b>【AI 前沿】{html.escape(n['title'])}</b>"
+
+    lines = ["<b>【AI 前沿】</b>", ""]
+    for n in items:
+        lines.append(f"▪ {html.escape(n['title'])}")
     return "\n".join(lines)
 
 
